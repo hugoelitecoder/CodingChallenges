@@ -1,626 +1,599 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using System.Diagnostics;
+using System.Numerics;
 
-// ------------------------------------------------------------
-// Geometry
-// ------------------------------------------------------------
-public readonly record struct Point(int X, int Y)
-{
-    public static double Distance(Point a, Point b)
-    {
-        double dx = a.X - b.X, dy = a.Y - b.Y;
-        return Math.Sqrt(dx * dx + dy * dy);
-    }
-}
-
-public readonly record struct Vec(double X, double Y)
-{
-    public static Vec operator +(Vec a, Vec b) => new(a.X + b.X, a.Y + b.Y);
-    public static Vec operator *(Vec a, double s) => new(a.X * s, a.Y * s);
-    public double Length => Math.Sqrt(X * X + Y * Y);
-    public Vec Normalized() { var l = Length; return l == 0 ? default : new(X / l, Y / l); }
-    public static implicit operator Vec(Point p) => new(p.X, p.Y);
-    public static implicit operator Point(Vec v) => new((int)v.X, (int)v.Y);
-}
-
-// ------------------------------------------------------------
-// Single PID (proportional / derivative / integral on demand)
-// ------------------------------------------------------------
-public sealed class Pid
-{
-    public double Kp { get; }
-    public double Ki { get; }
-    public double Kd { get; }
-    private double _prevErr, _sumErr;
-
-    public Pid(double kp, double ki = 0, double kd = 0) { Kp = kp; Ki = ki; Kd = kd; }
-
-    public double P(double error) => Kp * error;
-    public double D(double derivative) => Kd * derivative;
-
-    public int Regulate(int setpoint, int feedback)
-    {
-        double err = setpoint - feedback;
-        _sumErr += err;
-        double output = Kp * err + Ki * _sumErr + Kd * (err - _prevErr);
-        _prevErr = err;
-        return (int)Math.Round(output);
-    }
-}
-
-// ------------------------------------------------------------
-// Approach controller (formerly ControlLander)
-// ------------------------------------------------------------
-public sealed class ApproachController
-{
-    private const int HORIZONTAL_SPEED_DEADBAND = 2;
-    private const int MAX_ROTATION_CHANGE_PER_TURN = 12;
-    private readonly Pid _pidV = new(0.55, 0, 0);
-    private readonly Pid _pidH = new(5.0, 0, 0);
-    private readonly Pid _pidAngle = new(5.0, 0, 0);
-    private int _rotate, _power;
-
-    public (int rotate, int power) Step(int hSpeed, int hSetpoint, int vSpeed, int vSetpoint)
-    {
-        if (Math.Abs(hSetpoint - hSpeed) > HORIZONTAL_SPEED_DEADBAND)
-        {
-            _power = 4;
-            int hGain = _pidH.Regulate(hSetpoint, hSpeed);
-            int angleGain = _pidAngle.Regulate(vSetpoint, vSpeed) - 23;
-            if (hGain > 0) angleGain = -angleGain;
-            if (hGain < 0 && angleGain > 0) angleGain = 0;
-            else if (hGain > 0 && angleGain < 0) angleGain = 0;
-            if (hGain > 0 && hGain > angleGain) hGain = angleGain;
-            else if (hGain < 0 && hGain < angleGain) hGain = angleGain;
-
-            int desiredRotate = -Math.Clamp(hGain, -90, 90);
-            _rotate = MoveToward(_rotate, desiredRotate, MAX_ROTATION_CHANGE_PER_TURN);
-        }
-        else
-        {
-            _rotate = MoveToward(_rotate, 0, MAX_ROTATION_CHANGE_PER_TURN);
-            int g = -_pidV.Regulate(vSetpoint, vSpeed);
-            _power = g switch
-            {
-                < 1 => 4,
-                < 2 => 3,
-                < 3 => 2,
-                < 4 => 1,
-                _ => 0
-            };
-            if (Math.Abs(_rotate) > MAX_ROTATION_CHANGE_PER_TURN) _power = 4;
-        }
-        return (_rotate, _power);
-    }
-
-    private static int MoveToward(int value, int target, int maximumChange)
-    {
-        if (value < target) return Math.Min(value + maximumChange, target);
-        if (value > target) return Math.Max(value - maximumChange, target);
-        return value;
-    }
-}
-
-// ------------------------------------------------------------
-// Main player
-// ------------------------------------------------------------
 public class Player
 {
-    // Physics / game rules -----------------------------------------------
-    // These are facts from the game world / CodinGame Mars Lander rules.
-    private const double MARS_GRAVITY = 3.711;              // m/s^2 downward
-    private const double MAX_THRUST_ACCELERATION = 4.0;     // m/s^2 at power 4
-
-    // Safe touchdown limits. Stored as positive magnitudes for readability.
-    private const double MAX_SAFE_HORIZONTAL_SPEED = 20.0;  // m/s
-    private const double MAX_SAFE_DESCENT_SPEED = 40.0;     // m/s downward
-
-    // Controller policy --------------------------------------------------
-    // These are intentional behavior choices, not hidden physics constants.
-    private const double MAX_PLANNED_TILT_DEGREES = 45.0;
-    private const double FINAL_APPROACH_LOOKAHEAD_SECONDS = 1.9;
-    private const double PANIC_LOOKAHEAD_SECONDS = 60.0;
-
-    // Keep waypoint approach speed conservative so final landing starts with manageable lateral speed.
-    private const int MAX_WAYPOINT_HORIZONTAL_SPEED = 35;
-
-    // Do not dive toward a waypoint faster than the current horizontal travel time can support.
-    // This keeps the previous horizontal-speed fix, but prevents low waypoint targets from
-    // pulling the lander into terrain before it reaches them.
-    private const double WAYPOINT_MIN_TIME_TO_TARGET_SECONDS = 1.0;
-    private const double WAYPOINT_VERTICAL_PROFILE_GAIN = 1.0;
-
-    // Keep the target just below the legal landing limit: 40 - 1.4 = 38.6 m/s.
-    private const double TARGET_DESCENT_SPEED_MARGIN = 1.4;
-
-    // Start the final unpowered coast calculation around 30 m/s downward.
-    private const double COAST_START_DESCENT_SPEED = 0.75 * MAX_SAFE_DESCENT_SPEED;
-
-    // Safety margins around physically-derived thresholds.
-    private const double WAYPOINT_RADIUS_SAFETY_FACTOR = 1.5;
-    private const double HORIZONTAL_SETTLE_SAFETY_FACTOR = 1.25;
-    private const double HORIZONTAL_BRAKE_LOOKAHEAD_SECONDS = 2.75;
-    private const double VERTICAL_RESPONSE_SAFETY_FACTOR = 1.35;
-    private const double PLANNED_VERTICAL_ACCELERATION = 1.8 * MARS_GRAVITY;
-    private const double STEEP_TERRAIN_SIDE_MARGIN_FACTOR = 0.45;
-
-    // Angle PID scaling: at the reference position and speed errors, request ~30 degrees.
-    private const double FULL_POSITION_ERROR_METERS = 185.0;
-    private const double FULL_SPEED_ERROR = 24.7;
-    private const double POSITION_CONTROL_WEIGHT = 2.8;
-    private const double SPEED_CONTROL_WEIGHT = 8.2;
-    private const double MAX_HORIZONTAL_CONTROL_ANGLE_DEGREES = 30.37;
-
-    private static readonly double POSITIONAL_P_GAIN =
-        POSITION_CONTROL_WEIGHT / FULL_POSITION_ERROR_METERS;
-
-    private static readonly double DERIVATIVE_D_GAIN =
-        SPEED_CONTROL_WEIGHT / FULL_SPEED_ERROR;
-
-    private static readonly double ANGLE_CONTROL_AGGRESSIVENESS =
-        MAX_HORIZONTAL_CONTROL_ANGLE_DEGREES / (POSITION_CONTROL_WEIGHT + SPEED_CONTROL_WEIGHT);
-
-    // Derived physics ----------------------------------------------------
-    private static readonly double MAX_PLANNED_TILT_RADIANS = DegToRad(MAX_PLANNED_TILT_DEGREES);
-
-    private static readonly double NET_UP_ACCELERATION =
-        MAX_THRUST_ACCELERATION - MARS_GRAVITY;
-
-    // Horizontal acceleration available while still exactly compensating gravity vertically.
-    private static readonly double MAX_HOVERABLE_HORIZONTAL_ACCELERATION = Math.Sqrt(
-        MAX_THRUST_ACCELERATION * MAX_THRUST_ACCELERATION -
-        MARS_GRAVITY * MARS_GRAVITY);
-
-    private static readonly double MAX_AGGRESSIVE_HORIZONTAL_ACCELERATION =
-        MAX_THRUST_ACCELERATION * Math.Sin(MAX_PLANNED_TILT_RADIANS);
-
-    private static readonly double DOWNWARD_ACCELERATION_DURING_AGGRESSIVE_BRAKE = Math.Max(
-        0.0,
-        MARS_GRAVITY - MAX_THRUST_ACCELERATION * Math.Cos(MAX_PLANNED_TILT_RADIANS));
-
-    // Derived thresholds -------------------------------------------------
-    private static readonly double V_TIMESCALE =
-        (MAX_SAFE_DESCENT_SPEED / PLANNED_VERTICAL_ACCELERATION) * VERTICAL_RESPONSE_SAFETY_FACTOR;
-
-    private static readonly double H_TIMESCALE =
-        (MAX_SAFE_HORIZONTAL_SPEED / MAX_HOVERABLE_HORIZONTAL_ACCELERATION) * HORIZONTAL_SETTLE_SAFETY_FACTOR;
-
-    private static readonly double H_BRAKE_THR =
-        MAX_AGGRESSIVE_HORIZONTAL_ACCELERATION * HORIZONTAL_BRAKE_LOOKAHEAD_SECONDS;
-
-    private static readonly int WAYPOINT_REACHED_THRESHOLD = (int)Math.Ceiling(
-        StoppingDistance(MAX_SAFE_HORIZONTAL_SPEED, MAX_HOVERABLE_HORIZONTAL_ACCELERATION) *
-        WAYPOINT_RADIUS_SAFETY_FACTOR);
-
-    private static readonly int WAYPOINT_ALTITUDE_CLEARANCE = (int)Math.Ceiling(
-        AltitudeLostDuringHorizontalBrake(
-            MAX_SAFE_HORIZONTAL_SPEED,
-            MAX_SAFE_DESCENT_SPEED,
-            MAX_AGGRESSIVE_HORIZONTAL_ACCELERATION,
-            DOWNWARD_ACCELERATION_DURING_AGGRESSIVE_BRAKE));
-
-    private static readonly int FINAL_APPROACH_ALT =
-        (int)Math.Ceiling(MAX_SAFE_DESCENT_SPEED * FINAL_APPROACH_LOOKAHEAD_SECONDS);
-
-    private static readonly double TARGET_DESCENT_SPEED =
-        MAX_SAFE_DESCENT_SPEED - TARGET_DESCENT_SPEED_MARGIN;
-
-    private static readonly int CUTOFF_VSPEED =
-        -(int)Math.Round(COAST_START_DESCENT_SPEED);
-
-    private static readonly int CUTOFF_ALT = (int)Math.Ceiling(
-        FreeFallDistanceToSpeed(COAST_START_DESCENT_SPEED, TARGET_DESCENT_SPEED, MARS_GRAVITY));
-
-    private static readonly int CRITICAL_HDIST =
-        (int)Math.Ceiling(MAX_SAFE_HORIZONTAL_SPEED * PANIC_LOOKAHEAD_SECONDS);
-
-    private static readonly int CRITICAL_ALT_BUFFER = (int)Math.Ceiling(
-        AltitudeLostWhileRecoveringVerticalSpeed(
-            MAX_SAFE_DESCENT_SPEED,
-            NET_UP_ACCELERATION,
-            PANIC_LOOKAHEAD_SECONDS));
-
-    private static double DegToRad(double degrees) => degrees * Math.PI / 180.0;
-
-    private static double StoppingDistance(double speed, double acceleration) =>
-        speed * speed / (2.0 * acceleration);
-
-    private static double FreeFallDistanceToSpeed(
-        double fromDownwardSpeed,
-        double toDownwardSpeed,
-        double downwardAcceleration) =>
-        (toDownwardSpeed * toDownwardSpeed - fromDownwardSpeed * fromDownwardSpeed) /
-        (2.0 * downwardAcceleration);
-
-    private static double AltitudeLostDuringHorizontalBrake(
-        double horizontalSpeed,
-        double downwardSpeed,
-        double horizontalAcceleration,
-        double extraDownwardAcceleration)
+    private const double G = 3.711;
+    private static int _left, _right, _pad, _padSegment;
+    private static bool _folded, _fastStart;
+    private static Vector2[] _terrain = Array.Empty<Vector2>();
+    private static readonly List<Vector2> _path = new();
+    private static readonly Dictionary<(Vector2, Vector2, int, int), (float, Vector2[])> _routes = new();
+    private static int _waypoint, _turn, _lastPlan;
+    private static float _clearance;
+    private static int _previousRate;
+    private readonly record struct Policy(int ClimbTilt, int Margin, int Descent, double Coast, float Goal, int Transit = 25, int Cruise = 0, int Route = 0, int Look = 3, float Entry = 0, bool Blend = false, int ExitSpeed = 0, int Response = 7, int Step = 8, double Smooth = 0.008, bool FullTurn = false);
+    private static Policy _policy = new(50, 150, 34, 0, 0.5f, Smooth: 0);
+    private const int MaxTurn = 15;
+    private const int RecoveryAfter = 48;
+    public static void Main()
     {
-        double t = horizontalSpeed / horizontalAcceleration;
-        return downwardSpeed * t + 0.5 * extraDownwardAcceleration * t * t;
+        var n = int.Parse(Console.ReadLine()!);
+        var x = new int[n];
+        var y = new int[n];
+        for (var i = 0; i < n; i++)
+        {
+            var p = Array.ConvertAll(Console.ReadLine()!.Split(' '), int.Parse);
+            x[i] = p[0];
+            y[i] = p[1];
+        }
+        Console.Error.WriteLine(string.Join(",", x));
+        Console.Error.WriteLine(string.Join(",", y));
+        Init(x, y);
+        var first = true;
+        while (Console.ReadLine() is string line)
+        {
+            if (first) Console.Error.WriteLine(line);
+            var p = Array.ConvertAll(line.Split(' '), int.Parse);
+            if (first) ChoosePolicy(p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+            first = false;
+            var (angle, power) = Control(p[0], p[1], p[2], p[3], p[5], p[6]);
+            Console.WriteLine($"{angle} {power}");
+        }
     }
 
-    private static double AltitudeLostWhileRecoveringVerticalSpeed(
-        double initialDownwardSpeed,
-        double upwardAcceleration,
-        double seconds) =>
-        Math.Max(0.0, initialDownwardSpeed * seconds - 0.5 * upwardAcceleration * seconds * seconds);
-
-    // State --------------------------------------------------------------
-    private static readonly Queue<Point> _flightPlan = new();
-    private static Point _target;
-    private static int _padLeftX, _padRightX, _padY;
-    private static bool _finalApproach;
-    private static int _desiredRotation;
-    private static Pid _angle = null!;
-    private static Pid _verticalThrust = null!;
-    private static ApproachController _approach = null!;
-
-    // ===================================================================
-    static void Main()
+    internal static void Init(int[] x, int[] y)
     {
-        var surface = ReadSurface(out var padBegin, out var padEnd);
-        _padLeftX = padBegin.X; _padRightX = padEnd.X; _padY = padBegin.Y;
-
-        _angle = new Pid(POSITIONAL_P_GAIN * ANGLE_CONTROL_AGGRESSIVENESS, 0,
-                        DERIVATIVE_D_GAIN * ANGLE_CONTROL_AGGRESSIVENESS);
-        _verticalThrust = new Pid(1.0 / V_TIMESCALE);
-        _approach = new ApproachController();
-
-        bool first = true;
-        while (true)
+        _terrain = new Vector2[x.Length];
+        ResetPath();
+        _routes.Clear();
+        _folded = false;
+        for (var i = 0; i < x.Length; i++)
         {
-            var (X, Y, hSpeed, vSpeed, _, rotate, _) = ReadTelemetry();
+            _terrain[i] = new Vector2(x[i], y[i]);
+            if (i > 0 && x[i] <= x[i - 1]) _folded = true;
+        }
+        for (var i = 1; i < x.Length; i++)
+        {
+            if (y[i] != y[i - 1] || x[i] <= x[i - 1]) continue;
+            _left = x[i - 1];
+            _right = x[i];
+            _pad = y[i];
+            _padSegment = i;
+            break;
+        }
+    }
 
-            if (first)
+    private static (int, int) Control(double x, double y, double vx, double vy, int angle, int power) =>
+        Fly(new Vector2((float)x, (float)y), new Vector2((float)vx, (float)vy), angle, power);
+
+    private static (int, int) Select(double ax, double ay, int angle, int power, int limit, double weight, Vector2 pos = default, Vector2 vel = default, bool cave = false)
+    {
+        var best = double.PositiveInfinity;
+        var result = (angle, power);
+        var step = Math.Min(_policy.Step, 8 + Math.Clamp((int)((Math.Abs(vel.X) - 65) / 15), 0, 4));
+        if (_policy.FullTurn)
+        {
+            // Recovery policies only: when the wanted thrust direction is far from the current angle
+            // (for example a start that is tilted the wrong way), turn at the full 15 degrees per turn.
+            var wanted = Math.Clamp(Math.Atan2(-ax, ay + G) * 180 / Math.PI, -limit, limit);
+            if (Math.Abs(wanted - angle) > 2 * step) step = MaxTurn;
+        }
+        for (var pass = 0; pass < (cave ? 2 : 1); pass++)
+        {
+            for (var r = Math.Clamp(-limit, angle - step, angle + step); r <= Math.Clamp(limit, angle - step, angle + step); r++)
             {
-                BuildFlightPlan(new Point(X, Y), surface);
-                PrintDebugMap(new Point(X, Y), surface, _flightPlan.ToList());
-                AdvanceTarget();
-                first = false;
+                var rad = r * Math.PI / 180;
+                var sin = Math.Sin(rad);
+                var cos = Math.Cos(rad);
+                for (var p = Math.Max(0, power - 1); p <= Math.Min(4, power + 1); p++)
+                {
+                    var dx = -p * sin - ax;
+                    var dy = p * cos - G - ay;
+                    var dr = r - angle;
+                    var dp = p - power;
+                    var score = dx * dx + weight * dy * dy + 0.008 * dr * dr + 0.035 * dp * dp + _policy.Smooth * (dr - _previousRate) * (dr - _previousRate);
+                    if (score >= best) continue;
+                    if (pass == 1) score += CollisionCost(pos, vel, new Vector2((float)(-p * sin), (float)(p * cos - G)));
+                    if (score >= best) continue;
+                    best = score;
+                    result = (r, p);
+                }
             }
-
-            if (!_finalApproach &&
-                (Point.Distance(new Point(X, Y), _target) < WAYPOINT_REACHED_THRESHOLD ||
-                 HasPassedTargetX(X, hSpeed, Y)))
-            {
-                Console.Error.WriteLine($"Waypoint ({_target.X},{_target.Y}) reached.");
-                AdvanceTarget();
-            }
-
-            (int finalRotate, int finalPower) = _finalApproach
-                ? PrecisionLand(X, Y, hSpeed, vSpeed, rotate)
-                : NavigateToWaypoint(X, Y, hSpeed, vSpeed);
-
-            Console.WriteLine($"{finalRotate} {finalPower}");
+            if (!cave || pass != 0) break;
+            var a = result.Item1 * Math.PI / 180;
+            var risk = CollisionCost(pos, vel, new Vector2((float)(-result.Item2 * Math.Sin(a)), (float)(result.Item2 * Math.Cos(a) - G)));
+            if (risk == 0) break;
+            best += risk;
         }
-    }
-
-    // ---- Frame controllers --------------------------------------------
-    private static (int rotate, int power) PrecisionLand(int X, int Y, int hSpeed, int vSpeed, int rotate)
-    {
-        _desiredRotation = DesiredRotation(X, Y, hSpeed);
-        int power = DesiredThrust(X, Y, hSpeed, vSpeed, rotate);
-        PrintLandingTelemetry(X, Y, hSpeed, vSpeed, _desiredRotation, power);
-        return (_desiredRotation, power);
-    }
-
-    private static (int rotate, int power) NavigateToWaypoint(int X, int Y, int hSpeed, int vSpeed)
-    {
-        Console.Error.WriteLine($"NAV: Target=({_target.X},{_target.Y})");
-
-        int hSet = Math.Clamp((int)((_target.X - X) * 0.12),
-                              -MAX_WAYPOINT_HORIZONTAL_SPEED,
-                               MAX_WAYPOINT_HORIZONTAL_SPEED);
-
-        int vSet = DesiredWaypointVerticalSpeed(X, Y, hSet);
-        return _approach.Step(hSpeed, hSet, vSpeed, vSet);
-    }
-
-    private static int DesiredWaypointVerticalSpeed(int x, int y, int hSet)
-    {
-        int dy = _target.Y - y;
-
-        // Original behavior: proportional descent/climb toward the waypoint.
-        int proportional = Math.Clamp((int)(dy * 0.15), -40, 40);
-
-        // New guard: when the waypoint is still far away horizontally, descend only
-        // fast enough to arrive near its altitude when we also arrive near its X.
-        // Without this, the lander can hold HSpeed=-35 and VSpeed=-40, hitting
-        // terrain before it ever reaches a low waypoint.
-        double travelSpeed = Math.Max(MAX_SAFE_HORIZONTAL_SPEED, Math.Abs(hSet));
-        double timeToTargetX = Math.Max(
-            WAYPOINT_MIN_TIME_TO_TARGET_SECONDS,
-            Math.Abs(_target.X - x) / travelSpeed);
-
-        int profiled = Math.Clamp(
-            (int)Math.Round((dy / timeToTargetX) * WAYPOINT_VERTICAL_PROFILE_GAIN),
-            -40,
-             40);
-
-        // For downward travel both values are negative; taking Max chooses the safer,
-        // slower descent. For upward travel both are positive; taking Min avoids an
-        // over-aggressive climb command.
-        return dy < 0 ? Math.Max(proportional, profiled)
-                      : Math.Min(proportional, profiled);
-    }
-
-    private static bool HasPassedTargetX(int x, int hSpeed, int y)
-    {
-        int previousX = x - hSpeed; // telemetry is roughly one-second steps
-
-        bool crossed =
-            (previousX <= _target.X && x >= _target.X) ||
-            (previousX >= _target.X && x <= _target.X);
-
-        bool closeEnoughVertically =
-            y <= _target.Y + WAYPOINT_REACHED_THRESHOLD * 5;
-
-        return crossed && closeEnoughVertically;
-    }
-
-    // ---- Precision-landing math (unchanged) ---------------------------
-    private static int DesiredRotation(int x, int y, int hSpeed)
-    {
-        if (IsPanic(x, y) && hSpeed != 0) return 0;
-
-        double horizontalError = HorizontalDistanceFromPad(x);
-        double effectiveH = (Math.Abs(hSpeed) > H_BRAKE_THR && y > _padY + FINAL_APPROACH_ALT) ? hSpeed : 0;
-        return Math.Clamp((int)Math.Round(_angle.P(horizontalError) + _angle.D(effectiveH)), -90, 90);
-    }
-
-    private static int DesiredThrust(int x, int y, int hSpeed, int vSpeed, int rotation)
-    {
-        if (IsPanic(x, y) && vSpeed < -1) return 4;
-        if (ShouldCutoff(x, y, vSpeed)) return 0;
-
-        bool braking = (rotation < 0 && hSpeed < 0) || (rotation > 0 && hSpeed > 0);
-        int hThrust = braking ? Math.Abs((int)Math.Round(hSpeed / H_TIMESCALE)) : 0;
-        int vThrust = (int)Math.Round(_verticalThrust.P(-vSpeed));
-        return Math.Clamp(hThrust + vThrust, 0, 4);
-    }
-
-    private static bool ShouldCutoff(int x, int y, int vSpeed) =>
-        HorizontalDistanceFromPad(x) == 0 &&
-        _desiredRotation == 0 &&
-        y - _padY < CUTOFF_ALT &&
-        vSpeed > CUTOFF_VSPEED;
-
-    private static bool IsPanic(int x, int y) =>
-        (y - _padY) < CRITICAL_ALT_BUFFER &&
-        Math.Abs(HorizontalDistanceFromPad(x)) > CRITICAL_HDIST;
-
-    private static int HorizontalDistanceFromPad(int x) =>
-        x < _padLeftX ? x - _padLeftX :
-        x > _padRightX ? x - _padRightX : 0;
-
-    // ---- Flight plan ---------------------------------------------------
-    private static void AdvanceTarget()
-    {
-        _target = _flightPlan.Dequeue();
-        if (_flightPlan.Count == 0)
-        {
-            _finalApproach = true;
-            Console.Error.WriteLine("Engaging precision landing controller.");
-        }
-    }
-
-    private static void BuildFlightPlan(Point start, Point[] surface)
-    {
-        _flightPlan.Clear();
-        foreach (var w in PlanPath(surface, start, WAYPOINT_ALTITUDE_CLEARANCE))
-            _flightPlan.Enqueue(w);
-        if (_flightPlan.Count > 1 && start.Y > _flightPlan.Peek().Y) _flightPlan.Dequeue();
-    }
-
-    private static List<Point> PlanPath(Point[] surface, Point start, double safeAltitude)
-    {
-        var waypoints = StrategicWaypoints(surface, safeAltitude);
-        if (waypoints.Count == 0) return new();
-
-        int padIndex = FindPadIndex(surface);
-        if (padIndex == -1) return new();
-
-        int target = padIndex + 1;
-        int source = ClosestWaypoint(waypoints, start);
-
-        // Dijkstra with priority queue
-        var dist = Enumerable.Repeat(double.PositiveInfinity, waypoints.Count).ToArray();
-        var prev = new int[waypoints.Count];
-        Array.Fill(prev, -1);
-        dist[source] = 0;
-
-        var pq = new PriorityQueue<int, double>();
-        pq.Enqueue(source, 0);
-
-        while (pq.TryDequeue(out int u, out double d))
-        {
-            if (d > dist[u]) continue;
-            if (u == target) break;
-            for (int v = 0; v < waypoints.Count; v++)
-            {
-                if (v == u) continue;
-                if (IsObstructed(waypoints[u], waypoints[v], surface)) continue;
-                double alt = dist[u] + Point.Distance(waypoints[u], waypoints[v]);
-                if (alt < dist[v]) { dist[v] = alt; prev[v] = u; pq.Enqueue(v, alt); }
-            }
-        }
-
-        var path = new List<Point>();
-        for (int c = target; c != -1; c = prev[c]) path.Add(waypoints[c]);
-        path.Reverse();
-        return Simplify(path, surface);
-    }
-
-    private static List<Point> Simplify(List<Point> path, Point[] surface)
-    {
-        if (path.Count < 3) return path;
-        var simplified = new List<Point> { path[0] };
-        int i = 0;
-        while (i < path.Count - 1)
-        {
-            int last = i + 1;
-            for (int k = i + 2; k < path.Count; k++)
-            {
-                if (IsObstructed(path[i], path[k], surface)) break;
-                last = k;
-            }
-            simplified.Add(path[last]);
-            i = last;
-        }
-        return simplified;
-    }
-
-    private static bool IsObstructed(Point p1, Point p2, Point[] surface)
-    {
-        for (int i = 0; i < surface.Length - 1; i++)
-            if (SegmentsIntersect(p1, p2, surface[i], surface[i + 1])) return true;
-        return false;
-    }
-
-    private static List<Point> StrategicWaypoints(Point[] surface, double safeAltitude)
-    {
-        if (surface.Length < 2) return new();
-        var result = new List<Point>();
-
-        Vec Normal(int from, int to)
-        {
-            var seg = new Vec(surface[to].X - surface[from].X, surface[to].Y - surface[from].Y);
-            return new Vec(-seg.Y, seg.X).Normalized();
-        }
-
-        Point OffsetWaypoint(Point point, Vec normal)
-        {
-            double clearance = safeAltitude * (1.0 + STEEP_TERRAIN_SIDE_MARGIN_FACTOR * Math.Abs(normal.X));
-            return (Vec)point + normal * clearance;
-        }
-
-        result.Add(OffsetWaypoint(surface[0], Normal(0, 1)));
-
-        for (int i = 1; i < surface.Length - 1; i++)
-        {
-            Vec n = (Normal(i - 1, i) + Normal(i, i + 1)).Normalized();
-            result.Add(OffsetWaypoint(surface[i], n));
-        }
-
-        int last = surface.Length - 1;
-        result.Add(OffsetWaypoint(surface[last], Normal(last - 1, last)));
+        _previousRate = result.Item1 - angle;
         return result;
     }
 
-    private static int FindPadIndex(Point[] surface)
+    private static void ChoosePolicy(double x, double y, double vx, double vy, int fuel, int angle, int power)
     {
-        for (int i = 0; i < surface.Length - 1; i++)
-            if (surface[i].Y == surface[i + 1].Y) return i;
-        return -1;
-    }
-
-    private static int ClosestWaypoint(List<Point> wps, Point pos)
-    {
-        int best = 0;
-        double minSq = double.MaxValue;
-        for (int i = 0; i < wps.Count; i++)
+        var timer = Stopwatch.StartNew();
+        var best = double.NegativeInfinity;
+        _fastStart = Math.Abs(vx) > 65 || Math.Abs(vy) > 24;
+        var chosen = new Policy(50, 150, 34, 0, 0.5f, Smooth: 0);
+        var seeds = SurfacePolicies(new Vector2((float)x, (float)y), new Vector2((float)vx, (float)vy), timer);
+        var random = new Random(12345);
+        var seen = new HashSet<Policy>();
+        var recovery = false;
+        var recoveryStart = 0;
+        for (var i = 0; i < (_folded ? 180 : 220) && timer.ElapsedMilliseconds < 680; i++)
         {
-            double dx = wps[i].X - pos.X, dy = wps[i].Y - pos.Y;
-            double sq = dx * dx + dy * dy;
-            if (sq < minSq) { minSq = sq; best = i; }
-        }
-        return best;
-    }
-
-    private static bool SegmentsIntersect(Point p1, Point q1, Point p2, Point q2)
-    {
-        int o1 = Orient(p1, q1, p2), o2 = Orient(p1, q1, q2);
-        int o3 = Orient(p2, q2, p1), o4 = Orient(p2, q2, q1);
-        return o1 != o2 && o3 != o4;
-    }
-
-    private static int Orient(Point p, Point q, Point r)
-    {
-        long v = (long)(q.Y - p.Y) * (r.X - q.X) - (long)(q.X - p.X) * (r.Y - q.Y);
-        return v == 0 ? 0 : v > 0 ? 1 : 2;
-    }
-
-    // ---- I/O -----------------------------------------------------------
-    private static Point[] ReadSurface(out Point padBegin, out Point padEnd)
-    {
-        int n = int.Parse(Console.ReadLine()!);
-        var pts = new Point[n];
-        for (int i = 0; i < n; i++)
-        {
-            var t = Console.ReadLine()!.Split(' ');
-            pts[i] = new Point(int.Parse(t[0]), int.Parse(t[1]));
-        }
-        padBegin = padEnd = default;
-        for (int i = 0; i < n - 1; i++)
-            if (pts[i].Y == pts[i + 1].Y) { padBegin = pts[i]; padEnd = pts[i + 1]; break; }
-        return pts;
-    }
-
-    private static (int X, int Y, int hSpeed, int vSpeed, int fuel, int rotate, int power) ReadTelemetry()
-    {
-        var t = Console.ReadLine()!.Split(' ');
-        return (int.Parse(t[0]), int.Parse(t[1]), int.Parse(t[2]),
-                int.Parse(t[3]), int.Parse(t[4]), int.Parse(t[5]), int.Parse(t[6]));
-    }
-
-    private static void PrintLandingTelemetry(int x, int y, int hSpeed, int vSpeed, int rot, int pwr)
-    {
-        Console.Error.WriteLine("--- PRECISION LANDING ---");
-        Console.Error.WriteLine($"  Altitude:{y - _padY}m  PosErr:{-HorizontalDistanceFromPad(x)}m");
-        Console.Error.WriteLine($"  VSpeed:{vSpeed}  HSpeed:{hSpeed}");
-        Console.Error.WriteLine($"  Output: Angle={rot} Power={pwr}");
-    }
-
-    private static void PrintDebugMap(Point start, Point[] surface, List<Point> waypoints)
-    {
-        const int W = 90, H = 35, GW = 7000, GH = 3000;
-        var map = new char[H, W];
-        for (int r = 0; r < H; r++) for (int c = 0; c < W; c++) map[r, c] = ' ';
-
-        void Plot(int x, int y, char ch)
-        {
-            if (y >= 0 && y < H && x >= 0 && x < W) map[y, x] = ch;
-        }
-        (int mx, int my) ToMap(Point p) => (p.X * W / GW, (GH - p.Y) * H / GH);
-
-        for (int i = 0; i < surface.Length - 1; i++)
-        {
-            var (x1, y1) = ToMap(surface[i]);
-            var (x2, y2) = ToMap(surface[i + 1]);
-            char ch = surface[i].Y == surface[i + 1].Y ? '=' : '#';
-            int dx = Math.Abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
-            int dy = -Math.Abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
-            int err = dx + dy;
-            while (true)
+            var prior = seeds[random.Next(seeds.Count)];
+            var parent = i % 3 == 0 ? prior : chosen;
+            // No landing among the first candidates: the normal family cannot land this start,
+            // so the rest of the search uses the full turn rate (the seeds are tried again first).
+            if (!recovery && i >= RecoveryAfter && double.IsNegativeInfinity(best))
             {
-                Plot(x1, y1, ch);
-                if (x1 == x2 && y1 == y2) break;
-                int e2 = 2 * err;
-                if (e2 >= dy) { err += dy; x1 += sx; }
-                if (e2 <= dx) { err += dx; y1 += sy; }
+                recovery = true;
+                recoveryStart = i;
+                chosen = chosen with { FullTurn = true };
+            }
+            var policy = i < seeds.Count ? seeds[i]
+                : recovery && i - recoveryStart < seeds.Count ? seeds[i - recoveryStart]
+                : Vary(parent, random, i % 5 == 0 || double.IsNegativeInfinity(best));
+            if (recovery) policy = policy with { FullTurn = true };
+            if (!seen.Add(policy)) continue;
+            _policy = policy;
+            ResetPath();
+            var value = Simulate(x, y, vx, vy, fuel, angle, power, timer, best);
+            if (value <= best) continue;
+            best = value;
+            chosen = policy;
+        }
+        _policy = chosen;
+        ResetPath();
+    }
+
+    private static List<Policy> SurfacePolicies(Vector2 start, Vector2 velocity, Stopwatch timer)
+    {
+        var routes = new List<(double score, Policy policy)>();
+        var width = _right - _left;
+        var count = Math.Clamp(width / 250 + 1, 3, 7);
+        var edge = Math.Clamp(125f / width, 0.1f, 0.25f);
+        var speed = Math.Abs(velocity.X);
+        var fast = speed > 65 || Math.Abs(velocity.Y) > 24;
+        var mainMargin = Math.Clamp((int)(width * 0.09 + Math.Min(speed, 120) * 0.25), 65, 160);
+        for (var j = 0; j < count; j++)
+        {
+            var fraction = edge + (1 - edge * 2) * j / (count - 1);
+            var roof = Bounds(new Vector2(_left + width * fraction, _pad + 60)).Item2;
+            for (var k = 0; k < (roof < 2900 ? 4 : 3); k++)
+            {
+                if (timer.ElapsedMilliseconds >= 85) break;
+                var margin = k == 1 || k == 2 ? mainMargin : Math.Max(35, mainMargin / 2);
+                var p = new Policy(50, margin, 36, 0.36, fraction, Route: k == 2 ? 2 : 0, Entry: k == 3 ? 0.65f : 0);
+                _policy = p;
+                ResetPath();
+                _turn = 1;
+                Plan(start, ApproachPoint(p));
+                var distance = 0.0;
+                var ascent = 0.0;
+                var longest = 0.0;
+                var bends = 0.0;
+                var previous = start;
+                var direction = Vector2.Zero;
+                var heading = 0.0;
+                var valid = true;
+                foreach (var point in _path)
+                {
+                    var delta = point - previous;
+                    var length = delta.Length();
+                    if (!Clear(previous, point, 0)) { valid = false; break; }
+                    if (length > 1)
+                    {
+                        var unit = delta / length;
+                        if (direction == Vector2.Zero) heading = Math.Max(0, -Vector2.Dot(unit, velocity));
+                        else bends += 1 - Vector2.Dot(direction, unit);
+                        direction = unit;
+                    }
+                    distance += length;
+                    ascent += Math.Max(0, delta.Y);
+                    longest = Math.Max(longest, Math.Abs(delta.X));
+                    previous = point;
+                }
+                if (!valid) continue;
+                var climb = ascent > 55 ? Math.Clamp(11 - (int)(ascent / 200) - (int)Math.Max(0, -velocity.Y / 8), 6, 14) : 50;
+                var cruise = Math.Clamp((int)Math.Sqrt(2.6 * longest) + 15, 50, _folded ? 100 : 130);
+                var descent = Math.Clamp((int)(30 + (start.Y - _pad) / 150 - bends * 0.7), 25, 42);
+                var exit = Math.Clamp((int)Math.Sqrt(Math.Max(0, start.Y - _pad) * 0.8), 15, 35);
+                p = p with
+                {
+                    ClimbTilt = climb, Cruise = cruise, Transit = descent, ExitSpeed = exit,
+                    Response = fast ? 5 : bends > 0.5 ? 6 : 7, Step = fast ? 8 : 6,
+                    Smooth = fast ? 0.004 : 0.008, Blend = bends > 0.12,
+                    Descent = start.Y - _pad > 1600 ? 38 : 37, Coast = start.Y - _pad > 1600 ? 0.4 : 0.32, Look = fast ? 5 : 3
+                };
+                var stoppingX = Math.Clamp(start.X + velocity.X * speed / 6.4f, _left + 100, _right - 100);
+                var landingBias = fast ? Math.Abs(_left + width * fraction - stoppingX) * 0.35 : 0;
+                routes.Add((distance + ascent * 1.6 + bends * 140 + heading * 9 + landingBias, p));
             }
         }
-
-        for (int i = 0; i < waypoints.Count; i++)
+        routes.Sort((a, b) => a.score.CompareTo(b.score));
+        var seeds = new List<Policy>();
+        if (routes.Count > 0) seeds.Add(routes[0].policy);
+        seeds.Add(new Policy(50, 150, 34, 0, 0.5f, Smooth: 0));
+        foreach (var r in routes)
         {
-            var (mx, my) = ToMap(waypoints[i]);
-            Plot(mx, my, i == waypoints.Count - 1 ? 'A' : 'W');
+            var p = r.policy;
+            seeds.Add(p);
+            if (seeds.Count <= 8)
+                seeds.Add(p with { ClimbTilt = p.ClimbTilt < 50 ? Math.Max(5, p.ClimbTilt - 3) : 50,
+                    Transit = Math.Max(25, p.Transit - 6), ExitSpeed = Math.Max(0, p.ExitSpeed - 12), Response = 7, Step = 8, Smooth = 0.008 });
+            if (fast && seeds.Count <= 15)
+            {
+                seeds.Add(p with { ClimbTilt = 50, Response = 4, Step = 12, Smooth = 0.004, Cruise = Math.Min(130, Math.Max(p.Cruise, (int)speed)) });
+                seeds.Add(p with { Response = 4, Step = 10, Smooth = 0.008, Transit = Math.Max(25, p.Transit - 8), ExitSpeed = 10 });
+            }
+            else if (seeds.Count <= 14)
+                seeds.Add(p with { Response = 5, Step = 8, Smooth = 0.004, Descent = 36, Coast = 0.32 });
+            if (seeds.Count >= 30) break;
         }
-        var (sx0, sy0) = ToMap(start); Plot(sx0, sy0, 'L');
+        seeds.Add(new Policy(10, 70, 37, 0.36, 0.5f, 38, 80, 0, 3, 0, true, 28, 6));
+        ResetPath();
+        return seeds;
+    }
 
-        Console.Error.WriteLine("--- Flight Plan Visualization ---");
-        var sb = new StringBuilder();
-        for (int r = 0; r < H; r++)
+    private static Vector2 ApproachPoint(Policy p)
+    {
+        var center = _left + (_right - _left) * p.Goal;
+        var roof = Bounds(new Vector2(center, _pad + 60)).Item2;
+        var baseY = Math.Min(_pad + 220, (roof + _pad) * 0.5f);
+        return new Vector2(center, baseY + p.Entry * Math.Max(0, roof - p.Margin - baseY));
+    }
+
+    private static Policy Vary(Policy p, Random r, bool explore)
+    {
+        if (explore)
+            return new Policy(r.Next(5) == 0 ? 50 : r.Next(5, 23), r.Next(35, 181),
+                r.Next(34, 39), r.Next(0, 11) * 0.04, r.Next(18, 83) * 0.01f,
+                r.Next(23, 41), r.Next(55, _folded ? 96 : 131), r.Next(2) * 2, r.Next(2, 7),
+                r.Next(0, 9) * 0.1f, r.Next(2) == 0, r.Next(0, 35), r.Next(5, 10), r.Next(6, _fastStart ? 13 : 9), r.Next(1, 7) * 0.004);
+        return r.Next(15) switch
         {
-            sb.Clear();
-            for (int c = 0; c < W; c++) sb.Append(map[r, c]);
-            Console.Error.WriteLine(sb);
+            0 => p with { Margin = Math.Clamp(p.Margin + r.Next(-25, 26), 25, 200) },
+            1 => p with { Descent = Math.Clamp(p.Descent + r.Next(-2, 3), 33, 38), Coast = Math.Clamp(p.Coast + r.Next(-3, 4) * 0.04, 0, 0.44) },
+            2 => p with { Goal = Math.Clamp(p.Goal + r.Next(-15, 16) * 0.01f, 0.15f, 0.85f) },
+            3 => p with { Cruise = Math.Clamp((p.Cruise == 0 ? 65 : p.Cruise) + r.Next(-15, 16), 45, 130) },
+            4 => p with { Margin = Math.Clamp(p.Margin + r.Next(-15, 16), 25, 200), Goal = Math.Clamp(p.Goal + r.Next(-12, 13) * 0.01f, 0.15f, 0.85f) },
+            5 => p with { ClimbTilt = r.Next(5) == 0 ? 50 : Math.Clamp(p.ClimbTilt + r.Next(-4, 5), 5, 22) },
+            6 => p with { Transit = Math.Clamp(p.Transit + r.Next(-5, 6), 20, 42) },
+            7 => p with { Route = r.Next(2) * 2 },
+            8 => p with { Entry = Math.Clamp(p.Entry + r.Next(-3, 4) * 0.1f, 0, 0.9f) },
+            9 => p with { Blend = !p.Blend },
+            10 => p with { ExitSpeed = Math.Clamp(p.ExitSpeed + r.Next(-8, 9), 0, 35) },
+            11 => p with { Response = Math.Clamp(p.Response + r.Next(-2, 3), 4, 10) },
+            12 => p with { Step = r.Next(6, _fastStart ? 13 : 9) },
+            13 => p with { Smooth = Math.Clamp(p.Smooth + r.Next(-2, 3) * 0.004, 0, 0.024) },
+            _ => p with { Look = Math.Clamp(p.Look + r.Next(-2, 3), 1, 8) }
+        };
+    }
+
+    private static void ResetPath()
+    {
+        _path.Clear();
+        _waypoint = _turn = _lastPlan = _previousRate = 0;
+    }
+
+    private static double Simulate(double x, double y, double vx, double vy, int fuel, int angle, int power, Stopwatch timer, double best)
+    {
+        var distance = 0.0;
+        var jerk = 0.0;
+        var previousChange = 0;
+        var risk = 0.0;
+        for (var i = 0; i < 500; i++)
+        {
+            if (timer.ElapsedMilliseconds >= 680 || fuel - distance * 0.025 - jerk * 0.04 - risk <= best) break;
+            var oldAngle = angle;
+            (angle, power) = Control(Math.Round(x), Math.Round(y), Math.Round(vx), Math.Round(vy), angle, power);
+            var change = angle - oldAngle;
+            jerk += Math.Abs(change - previousChange);
+            previousChange = change;
+            power = Math.Min(power, fuel);
+            fuel -= power;
+            var radians = angle * Math.PI / 180;
+            var ax = -power * Math.Sin(radians);
+            var ay = power * Math.Cos(radians) - G;
+            var nx = x + vx + 0.5 * ax;
+            var ny = y + vy + 0.5 * ay;
+            vx += ax;
+            vy += ay;
+            distance += Math.Sqrt((nx - x) * (nx - x) + (ny - y) * (ny - y));
+            var hit = Contact(new Vector2((float)x, (float)y), new Vector2((float)nx, (float)ny));
+            if (hit >= 0)
+                return hit == _padSegment && angle == 0 && Math.Abs(vx) <= 18 && vy >= -39
+                    ? fuel - distance * 0.025 - jerk * 0.04 - (_fastStart ? 55 : 45) * jerk / (i + 1) - risk : double.NegativeInfinity;
+            if (nx < 0 || nx > 6999 || ny < 0 || ny > 3000) break;
+            if (nx < _left || nx > _right || ny > _pad + 100)
+                risk += Math.Max(0, 35 - Clearance(new Vector2((float)nx, (float)ny))) * 0.025;
+            x = nx;
+            y = ny;
         }
-        Console.Error.WriteLine("L:Start W:Waypoint A:Approach =:Pad");
+        return double.NegativeInfinity;
+    }
+
+    private static int Contact(Vector2 a, Vector2 b)
+    {
+        var best = 2f;
+        var hit = -1;
+        for (var i = 1; i < _terrain.Length; i++)
+        {
+            var t = Intersection(a, b, _terrain[i - 1], _terrain[i]);
+            if (t >= best) continue;
+            best = t;
+            hit = i;
+        }
+        return hit;
+    }
+
+    private static (int, int) Fly(Vector2 pos, Vector2 vel, int angle, int power)
+    {
+        var goal = ApproachPoint(_policy);
+        _turn++;
+        if (_path.Count == 0 || _waypoint >= _path.Count ||
+            (_turn - _lastPlan >= 12 && !Clear(pos, _path[_waypoint], 0)))
+        {
+            _path.Clear();
+            _waypoint = 0;
+            Plan(pos, goal);
+            _lastPlan = _turn;
+        }
+        var projected = pos + vel * _policy.Look;
+        while (_waypoint + 1 < _path.Count && Clear(pos, _path[_waypoint + 1], _clearance * 0.85f) &&
+               Clear(projected, _path[_waypoint + 1], _clearance * 0.75f)) _waypoint++;
+        var target = _path.Count == 0 ? goal : _path[_waypoint];
+        if (_policy.Blend && _waypoint + 1 < _path.Count)
+        {
+            var lo = 0f;
+            var hi = 1f;
+            for (var i = 0; i < 5; i++)
+            {
+                var f = (lo + hi) * 0.5f;
+                var q = Vector2.Lerp(target, _path[_waypoint + 1], f);
+                if (Clear(pos, q, _clearance * 0.85f) && Clear(projected, q, _clearance * 0.75f)) lo = f;
+                else hi = f;
+            }
+            target = Vector2.Lerp(target, _path[_waypoint + 1], lo);
+        }
+        var dx = target.X - pos.X;
+        var dy = target.Y - pos.Y;
+        var alt = pos.Y - _pad;
+        var inside = pos.X >= _left + 80 && pos.X <= _right - 80;
+        var landing = inside && (alt <= 75 || Clear(pos, new Vector2(pos.X, _pad + 60), 25));
+        var (floor, ceiling, left, right) = Bounds(pos);
+        var crossing = false;
+        var sx = Math.Sign(dx) * Math.Min(_policy.Cruise > 0 ? _policy.Cruise : 65, Math.Min(Math.Sqrt(2.6 * Math.Abs(dx)), Math.Abs(dx) / 7));
+        var travel = Math.Max(10, Math.Max(Math.Abs(dx) / Math.Max(1, Math.Abs(sx)), Math.Abs(dy) / (dy < 0 ? _policy.Transit : 16)));
+        var tx = dx / travel;
+        var ty = dy / travel;
+        if (!landing)
+        {
+            var look = pos + new Vector2(vel.X * 10, 0);
+            if (Inside(look)) floor = Math.Max(floor, Bounds(look).Item1);
+            if (target.X < _left && dx < -200 || target.X > _right && dx > 200)
+            {
+                for (var d = 400; d <= 1600; d += 400)
+                {
+                    var ahead = pos + new Vector2(Math.Clamp(dx, -d, d), 0);
+                    if (Inside(ahead)) floor = Math.Max(floor, Bounds(ahead).Item1);
+                }
+                crossing = floor > _pad + 500 && pos.Y - floor < 1300;
+            }
+            var bottom = Math.Max(0, pos.Y - floor - 90);
+            var top = Math.Max(0, ceiling - pos.Y - 75);
+            var exit = _waypoint + 1 >= _path.Count && Clear(pos, goal, 25) ? _policy.ExitSpeed : 0;
+            ty = Math.Clamp(ty, -Math.Sqrt(0.40 * bottom + exit * exit), Math.Sqrt(4 * top));
+            if (vel.X * dx < 0 && Math.Abs(vel.X) > 10) ty = Math.Max(ty, -6);
+            if (crossing) ty = Math.Max(ty, Math.Clamp((floor + 400 - pos.Y) / 20, -1, 12));
+            if (dy < 0 && _waypoint + 1 < _path.Count && _path[_waypoint + 1].Y > target.Y - 100)
+                ty = Math.Max(ty, -Math.Sqrt(0.43 * Math.Abs(dy)));
+            if (dy > 100 && Math.Abs(vel.X) < 20 && vel.Y < -2)
+                tx *= Math.Clamp(1 + (dy - vel.Y * vel.Y / (2 * (4 - G))) / 300, 0, 1);
+        }
+        else
+        {
+            var stop = pos.X + vel.X * Math.Abs(vel.X) / 3.2f;
+            if (stop > _left + 80 && stop < _right - 80) tx = 0;
+            ty = Math.Abs(vel.X) < 18 ? -Math.Sqrt(_policy.Descent * _policy.Descent + _policy.Coast * Math.Max(0, alt)) : Math.Max(-30, -alt / (Math.Abs(vel.X) / 1.7 + 12));
+        }
+        tx = Math.Clamp(tx, -Math.Sqrt(3 * Math.Max(0, pos.X - left - 80)),
+                             Math.Sqrt(3 * Math.Max(0, right - pos.X - 80)));
+        var response = _fastStart && Math.Abs(vel.X) <= 65 && Math.Abs(vel.Y) <= 25 ? Math.Max(6, _policy.Response) : _policy.Response;
+        var ax = Math.Clamp((tx - vel.X) / response, -3.2, 3.2);
+        var ay = Math.Clamp((ty - vel.Y) / response, -2.2, 4 - G);
+        var weight = 3 + Math.Max(0, ty - vel.Y) * 0.65;
+        if (!landing)
+        {
+            var reserve = pos.Y - floor - 100 - Math.Pow(Math.Max(0, -vel.Y), 2) / (2 * (4 - G));
+            weight += Math.Clamp((200 - reserve) / 15, 0, 40);
+            if (crossing && vel.Y < 0) weight += 15 + Math.Max(0, -vel.Y);
+            if (vel.X > 0 && vel.X * vel.X / 3.2 > right - pos.X - 110 ||
+                vel.X < 0 && vel.X * vel.X / 3.2 > pos.X - left - 110) weight = Math.Min(weight, 2);
+        }
+        var limit = 50;
+        if (!landing && dy > 70 && vel.Y < Math.Min(10, ty) &&
+            !(vel.X > 0 && vel.X * vel.X / 3.2 > right - pos.X - 150 ||
+              vel.X < 0 && vel.X * vel.X / 3.2 > pos.X - left - 150))
+            limit = _policy.ClimbTilt;
+        if (!landing && vel.X * ax < 0 && vel.X * vel.X / 5 > (vel.X > 0 ? 6999 - pos.X : pos.X) - 180)
+        {
+            limit = 70;
+            weight = Math.Min(weight, 0.4);
+        }
+        if (landing && Math.Abs(vel.X) <= 18 && alt < Math.Max(115, -vel.Y * (Math.Abs(angle) / (double)Math.Min(8, _policy.Step) + 2)))
+        {
+            var touch = pos.X + vel.X * alt / Math.Max(8, -vel.Y);
+            if (touch > _left + 15 && touch < _right - 15)
+            {
+                limit = 0;
+                ax = 0;
+                weight = 5;
+            }
+        }
+        return Select(ax, ay, angle, power, limit, weight, pos, vel, !landing);
+    }
+
+    private static void Plan(Vector2 start, Vector2 goal)
+    {
+        var key = (start, goal, _policy.Margin, _policy.Route == 2 ? 2 : 0);
+        if (_turn == 1 && _routes.TryGetValue(key, out var route))
+        {
+            _clearance = route.Item1;
+            _path.AddRange(route.Item2);
+            return;
+        }
+        foreach (var margin in new[] { (float)_policy.Margin, Math.Min(100, _policy.Margin), 65f, 30f, 0f })
+        {
+            _clearance = margin;
+            if (Clear(start, goal, margin)) { _path.Add(goal); break; }
+            if (VisibilityPath(start, goal, margin)) break;
+        }
+        if (_path.Count == 0) _path.Add(goal);
+        if (_turn == 1) _routes[key] = (_clearance, _path.ToArray());
+    }
+
+    private static bool VisibilityPath(Vector2 start, Vector2 goal, float margin)
+    {
+        var nodes = new List<Vector2> { start, goal };
+        for (var i = 1; i + 1 < _terrain.Length; i++)
+        {
+            var p = _terrain[i];
+            if (Cross(p - _terrain[i - 1], _terrain[i + 1] - p) >= 0) continue;
+            for (var ring = 0; ring < 2; ring++)
+            for (var k = 0; k < 12; k++)
+            {
+                var a = k * Math.PI / 6;
+                var q = p + new Vector2((float)Math.Cos(a), (float)Math.Sin(a)) * (margin * (1.2f + 0.65f * ring) + 12);
+                if (Inside(q) && Clearance(q) >= margin) nodes.Add(q);
+            }
+        }
+        var cost = new float[nodes.Count];
+        var parent = new int[nodes.Count];
+        Array.Fill(cost, float.PositiveInfinity);
+        Array.Fill(parent, -1);
+        var queue = new PriorityQueue<int, float>();
+        var climb = _policy.Route == 2 ? 1.5f : 0;
+        cost[0] = 0;
+        queue.Enqueue(0, Vector2.Distance(start, goal) + Math.Max(0, goal.Y - start.Y) * climb);
+        while (queue.TryDequeue(out var u, out var priority))
+        {
+            if (priority > cost[u] + Vector2.Distance(nodes[u], goal) + Math.Max(0, goal.Y - nodes[u].Y) * climb + 0.1f) continue;
+            if (u == 1) break;
+            for (var v = 1; v < nodes.Count; v++)
+            {
+                if (v == u) continue;
+                var next = cost[u] + Vector2.Distance(nodes[u], nodes[v]) + Math.Max(0, nodes[v].Y - nodes[u].Y) * climb;
+                if (next >= cost[v] || !Clear(nodes[u], nodes[v], margin)) continue;
+                cost[v] = next;
+                parent[v] = u;
+                queue.Enqueue(v, next + Vector2.Distance(nodes[v], goal) + Math.Max(0, goal.Y - nodes[v].Y) * climb);
+            }
+        }
+        if (parent[1] < 0) return false;
+        for (var i = 1; i != 0; i = parent[i]) _path.Add(nodes[i]);
+        _path.Reverse();
+        return true;
+    }
+
+    private static bool Inside(Vector2 p)
+    {
+        if (p.X < 0 || p.X > 6999 || p.Y < 0 || p.Y > 3000) return false;
+        var inside = true;
+        for (var i = 1; i < _terrain.Length; i++)
+        {
+            var a = _terrain[i - 1];
+            var b = _terrain[i];
+            if ((a.X > p.X) != (b.X > p.X) && a.Y + (b.Y - a.Y) * (p.X - a.X) / (b.X - a.X) > p.Y)
+                inside = !inside;
+        }
+        return inside;
+    }
+
+    private static float Clearance(Vector2 p)
+    {
+        var d = Math.Min(Math.Min(p.X, 6999 - p.X), Math.Min(p.Y, 3000 - p.Y));
+        if (d <= 0) return d;
+        d *= d;
+        for (var i = 1; i < _terrain.Length; i++) d = Math.Min(d, DistanceSquared(p, _terrain[i - 1], _terrain[i]));
+        return MathF.Sqrt(d);
+    }
+
+    private static float DistanceSquared(Vector2 p, Vector2 a, Vector2 b)
+    {
+        var d = b - a;
+        return Vector2.DistanceSquared(p, a + d * Math.Clamp(Vector2.Dot(p - a, d) / Math.Max(1, d.LengthSquared()), 0, 1));
+    }
+
+    private static float Cross(Vector2 a, Vector2 b) => a.X * b.Y - a.Y * b.X;
+
+    private static float Intersection(Vector2 a, Vector2 b, Vector2 c, Vector2 d)
+    {
+        var u = b - a;
+        var v = d - c;
+        var den = Cross(u, v);
+        if (Math.Abs(den) < 0.00001f) return 2;
+        var t = Cross(c - a, v) / den;
+        var s = Cross(c - a, u) / den;
+        return t >= 0 && t <= 1 && s >= 0 && s <= 1 ? t : 2;
+    }
+
+    private static bool Clear(Vector2 a, Vector2 b, float margin)
+    {
+        if (!Inside(a) || !Inside(b)) return false;
+        for (var i = 1; i < _terrain.Length; i++)
+        {
+            var c = _terrain[i - 1];
+            var d = _terrain[i];
+            if (Intersection(a, b, c, d) <= 1 || Math.Min(Math.Min(DistanceSquared(a, c, d), DistanceSquared(b, c, d)),
+                Math.Min(DistanceSquared(c, a, b), DistanceSquared(d, a, b))) <= margin * margin) return false;
+        }
+        return true;
+    }
+
+    private static (float, float, float, float) Bounds(Vector2 p)
+    {
+        var floor = 0f;
+        var ceiling = 3000f;
+        var left = 0f;
+        var right = 6999f;
+        for (var i = 1; i < _terrain.Length; i++)
+        {
+            var a = _terrain[i - 1];
+            var b = _terrain[i];
+            if ((a.X > p.X) != (b.X > p.X))
+            {
+                var y = a.Y + (b.Y - a.Y) * (p.X - a.X) / (b.X - a.X);
+                if (y < p.Y) floor = Math.Max(floor, y);
+                else ceiling = Math.Min(ceiling, y);
+            }
+            if ((a.Y > p.Y) != (b.Y > p.Y))
+            {
+                var x = a.X + (b.X - a.X) * (p.Y - a.Y) / (b.Y - a.Y);
+                if (x < p.X) left = Math.Max(left, x);
+                else right = Math.Min(right, x);
+            }
+        }
+        return (floor, ceiling, left, right);
+    }
+
+    private static double CollisionCost(Vector2 pos, Vector2 vel, Vector2 acc)
+    {
+        var score = 0.0;
+        var last = pos;
+        for (var t = 2; t <= 12; t += 2)
+        {
+            var p = pos + vel * t + acc * (0.5f * t * t);
+            var d = Math.Max(0, 65 - Clearance(p));
+            score += d * d / (t * 30);
+            if (!Inside(p) || Contact(last, p) >= 0) score += 10000.0 / t;
+            last = p;
+        }
+        return score;
     }
 }
